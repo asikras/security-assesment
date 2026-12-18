@@ -1,0 +1,88 @@
+# Argo CD project for team-orders. Replaces the "default" project, which lets any app
+# deploy anything (including cluster-scoped resources) to any namespace on any cluster.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: orders
+  namespace: argocd
+spec:
+  description: team-orders workloads (staging and prod)
+
+  # Only the gitops repo. A compromised or typo'd Application cannot pull manifests from elsewhere.
+  sourceRepos:
+    - https://github.com/learnapp/platform-gitops.git
+
+  # Only the team's namespace, on the two registered clusters.
+  destinations:
+    - name: staging
+      namespace: orders
+    - name: prod
+      namespace: orders
+
+  # No cluster-scoped resources at all (ClusterRole, CRD, Namespace, webhooks, ...).
+  clusterResourceWhitelist: []
+
+  # Namespaced kinds the team may ship. Not listed, so refused:
+  #   Secret                      -> secrets come from ESO, never from git
+  #   SecretStore / ServiceAccount (IRSA) / RoleBinding / NetworkPolicy / ResourceQuota
+  #                               -> owned by the platform project
+  namespaceResourceWhitelist:
+    - {group: apps, kind: Deployment}
+    - {group: "", kind: Service}
+    - {group: "", kind: ConfigMap}
+    - {group: networking.k8s.io, kind: Ingress}
+    - {group: policy, kind: PodDisruptionBudget}
+    - {group: autoscaling, kind: HorizontalPodAutoscaler}
+    - {group: external-secrets.io, kind: ExternalSecret}
+
+  orphanedResources:
+    warn: true
+
+  # Prod changes only in working hours; manual sync stays possible for incidents (who may
+  # sync is controlled by RBAC below). Staging has no window.
+  syncWindows:
+    - kind: allow
+      schedule: "0 8 * * 1-4" # Mon-Thu 08:00
+      duration: 9h
+      timeZone: Europe/Dublin
+      applications: ["*-prod"]
+      manualSync: true
+
+  # Project roles are empty on purpose: CI does not talk to Argo CD. It only writes to git.
+  roles: []
+---
+# Staging: auto-sync, so a merged change is live in minutes.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: orders-api-staging
+  namespace: argocd
+spec:
+  project: orders
+  source:
+    repoURL: https://github.com/learnapp/platform-gitops.git
+    targetRevision: main
+    path: apps/orders-api/overlays/staging
+  destination:
+    name: staging
+    namespace: orders
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+---
+# Prod: no auto-sync. Git says what prod should be; an orders lead syncs it.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: orders-api-prod
+  namespace: argocd
+spec:
+  project: orders
+  source:
+    repoURL: https://github.com/learnapp/platform-gitops.git
+    targetRevision: main
+    path: apps/orders-api/overlays/prod
+  destination:
+    name: prod
+    namespace: orders
+  syncPolicy:
+    syncOptions: [PruneLast=true]

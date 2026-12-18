@@ -1,0 +1,9 @@
+# Helm values for payments (prod)
+replicaCount: 2
+image:
+  repository: 111122223333.dkr.ecr.eu-west-1.amazonaws.com/payments
+  tag: "1.18.4"
+env:
+  PSP_BASE_URL: https://api.psp.example
+  # TODO: move to a Secret (temporary, for the hotfix)
+  PSP_LIVE_KEY: psp_live_EXAMPLEDONOTUSE4eC39HqLyjWDarjtT1zdp7dc

@@ -1,0 +1,190 @@
+# Corrected deploy workflow for orders-api (replaces platform-gitops/.github/workflows/deploy.yml).
+#
+# What changed and why:
+#   - No static AWS key. GitHub OIDC -> role gha-ecr-publish (terraform/iam-github-actions.tf),
+#     which can only push images. It cannot read secrets.
+#   - Pull requests get NO AWS access and NO write token. They only run checks.
+#   - The AWS role is assumable only from the protected environment "ecr-publish" (main only).
+#   - The image is scanned before push and deployed by digest, never by a mutable tag.
+#   - Prod is a reviewed PR plus a manual Argo CD sync by an orders lead, not a push from CI.
+#   - Every third-party action is pinned to a commit SHA; default token permissions are none.
+#
+# Repo settings this relies on (not expressible in YAML):
+#   - Environment "ecr-publish": deployment branches = main only.
+#   - Environment "production": required reviewers = team-orders-leads, branches = main.
+#   - Branch ruleset on main: PR + 1 CODEOWNERS review, required check "checks";
+#     github-actions[bot] may push only apps/*/overlays/staging/** (staging bump).
+#   - Repository variable AWS_PUBLISH_ROLE_ARN (an ARN, not a secret).
+#   - Repository secrets GHA_DEPLOY_KEY_ID / GHA_DEPLOY_KEY_VALUE deleted, IAM user gha-deploy removed.
+
+name: orders-api
+
+on:
+  pull_request:
+    paths: ["services/orders-api/**", "apps/orders-api/**"]
+  push:
+    branches: [main]
+    paths: ["services/orders-api/**"]
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "Image digest to promote to prod (sha256:...)"
+        required: true
+        type: string
+
+permissions: {} # every job asks for exactly what it needs
+
+concurrency:
+  group: orders-api-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  SERVICE: orders-api
+  SERVICE_DIR: services/orders-api
+  REGISTRY: 111122223333.dkr.ecr.eu-west-1.amazonaws.com
+
+jobs:
+  # ---------------------------------------------------------------- PRs: checks only
+  checks:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Stop a leaked secret before it reaches main.
+      - name: Secret scan (PR commits)
+        uses: trufflesecurity/trufflehog@0f58ae7c5036094a1e3e750d18772af92821b503 # v3.90.5
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          extra_args: --results=verified,unknown # the action already fails the job on findings
+
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: Build (no push)
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: ${{ env.SERVICE_DIR }}
+          load: true
+          push: false
+          tags: ${{ env.SERVICE }}:pr-${{ github.event.pull_request.number }}
+
+      # Stop a bad image: fail on fixable HIGH/CRITICAL vulns and on secrets baked into layers.
+      - name: Image scan
+        uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # 0.33.1
+        with:
+          image-ref: ${{ env.SERVICE }}:pr-${{ github.event.pull_request.number }}
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  # ------------------------------------------------- main: build, scan, push by digest
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ecr-publish # the ONLY context whose OIDC sub the AWS role trusts
+    permissions:
+      contents: read
+      id-token: write # OIDC token for AWS; nothing else
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: Build
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: ${{ env.SERVICE_DIR }}
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ env.REGISTRY }}/${{ env.SERVICE }}:${{ github.sha }}
+
+      # Scan the exact image that will be pushed, before any AWS access exists in this job.
+      - name: Image scan
+        uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # 0.33.1
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.SERVICE }}:${{ github.sha }}
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: AWS credentials (OIDC, 15 min session)
+        uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1
+        with:
+          role-to-assume: ${{ vars.AWS_PUBLISH_ROLE_ARN }}
+          role-session-name: gha-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: eu-west-1
+
+      - uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076 # v2.0.1
+
+      - name: Push (tag = commit SHA, repo has immutable tags)
+        id: push
+        run: |
+          docker push "$REGISTRY/$SERVICE:$GITHUB_SHA"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$REGISTRY/$SERVICE:$GITHUB_SHA" | cut -d@ -f2)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------- staging: commit digest, Argo auto-syncs
+  bump-staging:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push to apps/*/overlays/staging only (enforced by the branch ruleset)
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set staging image digest
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          cd "apps/$SERVICE/overlays/staging"
+          kustomize edit set image "$REGISTRY/$SERVICE=$REGISTRY/$SERVICE@$DIGEST"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "orders-api: staging -> $DIGEST"
+          git push
+
+  # ------------------------------------- prod: reviewed PR; an orders lead syncs in Argo
+  promote-prod:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production # required reviewers: team-orders-leads
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Open promotion PR
+        env:
+          DIGEST: ${{ inputs.digest }} # via env, never interpolated into the script (injection)
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "invalid digest"; exit 1; }
+          # Only digests that already ran in staging may go to prod.
+          grep -q "$DIGEST" "apps/$SERVICE/overlays/staging/kustomization.yaml" \
+            || { echo "digest is not the one running in staging"; exit 1; }
+          branch="promote/$SERVICE-${DIGEST:7:12}"
+          git switch -c "$branch"
+          (cd "apps/$SERVICE/overlays/prod" && kustomize edit set image "$REGISTRY/$SERVICE=$REGISTRY/$SERVICE@$DIGEST")
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "orders-api: prod -> $DIGEST"
+          git push -u origin "$branch"
+          gh pr create --title "orders-api: promote $DIGEST to prod" \
+            --body "Promotes the digest currently running in staging. Merge, then an orders lead syncs orders-api-prod in Argo CD."

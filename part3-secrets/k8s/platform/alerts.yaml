@@ -1,0 +1,34 @@
+# The checks that must stay green BEFORE the previous DB credential stops working
+# (the next rotation, 30 days later, changes the previous user's password).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: orders-api-secrets
+  namespace: orders
+spec:
+  groups:
+    - name: orders-api-secrets
+      rules:
+        - alert: ExternalSecretNotSynced
+          # ESO cannot read Secrets Manager: pods keep the old value and drift towards an outage.
+          expr: externalsecret_status_condition{namespace="orders",condition="Ready",status="False"} == 1
+          for: 15m
+          labels: {severity: page}
+          annotations:
+            summary: "ExternalSecret {{ $labels.name }} in orders is not syncing"
+        - alert: ReloaderRestartFailed
+          # The Secret changed but the rolling restart failed: pods still hold the old
+          # credential. Fix before the next rotation (the definitive check is the
+          # pg_stat_activity query in ROTATION.md).
+          expr: increase(reloader_reload_executed_total{success="false"}[1h]) > 0
+          labels: {severity: ticket}
+          annotations:
+            summary: "Reloader failed to restart a workload after a Secret change"
+        - alert: DbAuthFailures
+          # From the RDS Postgres log via a CloudWatch metric filter on
+          # 'password authentication failed for user'. Any value during a rotation = stop and roll back.
+          expr: sum(rate(aws_rds_auth_failures_total{db="orders-db"}[5m])) > 0
+          for: 5m
+          labels: {severity: page}
+          annotations:
+            summary: "Postgres authentication failures on orders-db"

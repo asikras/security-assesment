@@ -1,0 +1,7 @@
+# From pull request to production
+
+1. **Pull request:** the `checks` job runs with a read-only token and **no AWS access**. TruffleHog stops a leaked secret in the PR's commits, and Trivy stops a bad image (fixable HIGH/CRITICAL vulnerabilities, or secrets baked into layers). Merging needs a CODEOWNERS review and the green `checks` job.
+2. **Merge to main:** `publish` runs in the protected `ecr-publish` environment (main only). It is the only place the AWS role trusts (`sub = repo:learnapp/platform-gitops:environment:ecr-publish`). It rebuilds, scans again **before** it gets AWS credentials, then pushes to ECR with an immutable tag. The 15-minute session can only push images, not read secrets.
+3. **Staging:** `bump-staging` commits the image **digest** to `overlays/staging`, and Argo CD (project `orders`) auto-syncs it. The project refuses `Secret` manifests, cluster-scoped kinds and other namespaces, so neither a leaked value nor an over-privileged manifest gets in through git.
+4. **Prod promotion:** a team lead approves the `production` environment. That opens a PR for a digest that already runs in staging, and the PR needs its own review.
+5. **Prod deploy:** after merge, an orders lead syncs `orders-api-prod` inside the sync window (rollback = sync an earlier revision). Pods get secrets from Secrets Manager through ESO at runtime, so no secret ever passes through CI, git or Argo CD.

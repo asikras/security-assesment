@@ -1,0 +1,40 @@
+# Argo CD RBAC for team-orders. Groups come from SSO (GitHub teams through Dex).
+# Note: in Argo CD, rollback is authorised by the "sync" action, so "may roll back" = "may sync".
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-rbac-cm
+  namespace: argocd
+data:
+  # No implicit read-only for every logged-in user (the stock default is role:readonly).
+  policy.default: ""
+  scopes: "[groups]"
+  policy.csv: |
+    # ---- role:orders-dev: all team-orders developers --------------------------------
+    # view: everything in the project, both envs (includes logs)
+    p, role:orders-dev, applications, get,      orders/*,          allow
+    p, role:orders-dev, logs,         get,      orders/*,          allow
+    # sync and roll back: staging only
+    p, role:orders-dev, applications, sync,     orders/*-staging,  allow
+    # restart a Deployment: staging only
+    p, role:orders-dev, applications, action/apps/Deployment/restart, orders/*-staging, allow
+
+    # ---- role:orders-lead: on-call / leads -----------------------------------------
+    p, role:orders-lead, applications, get,     orders/*,          allow
+    p, role:orders-lead, logs,         get,     orders/*,          allow
+    # sync and roll back: staging and prod
+    p, role:orders-lead, applications, sync,    orders/*,          allow
+    p, role:orders-lead, applications, action/apps/Deployment/restart, orders/*, allow
+
+    # ---- nobody on the team, in any env --------------------------------------------
+    # no create/update/delete of Applications (that is a git change, reviewed via CODEOWNERS)
+    # no "override" (sync with local manifests that bypass git)
+    # no exec into pods, no project or repository changes
+    p, role:orders-dev,  applications, override, orders/*, deny
+    p, role:orders-lead, applications, override, orders/*, deny
+    p, role:orders-dev,  exec,         create,   orders/*, deny
+    p, role:orders-lead, exec,         create,   orders/*, deny
+
+    # ---- group mapping ----------------------------------------------------------------
+    g, learnapp:team-orders,       role:orders-dev
+    g, learnapp:team-orders-leads, role:orders-lead
