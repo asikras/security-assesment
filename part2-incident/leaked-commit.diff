@@ -1,0 +1,18 @@
+commit 4f1c2a9e0b7d3c55e8a1f0d2b6c4e9a7f3d21b08
+Author: dev-intern <dev-intern@learnapp.example>
+Date:   Tue Jul 7 09:12:03 2026 +0000
+
+    quick fix: run report locally
+
+diff --git a/report-exporter/config/local.env b/report-exporter/config/local.env
+new file mode 100644
+index 0000000..9c3e1a2
+--- /dev/null
++++ b/report-exporter/config/local.env
+@@ -0,0 +1,6 @@
++# copied from prod VM so I can debug locally
++AWS_REGION=eu-west-1
++AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
++AWS_SECRET_ACCESS_KEY=<40-character secret, redacted in this exercise copy>
++REPORT_BUCKET=learnapp-reports-prod
++EXPORT_BUCKET=learnapp-user-exports
